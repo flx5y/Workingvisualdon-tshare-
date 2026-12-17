@@ -1,0 +1,327 @@
+--[[
+    ALYA SPAWNER
+    Blox Fruits inventory fruit retriever (Delta Executor compatible)
+
+    What it does:
+      1. Reads YOUR real inventory from the server (CommF_ "getInventory").
+      2. If you own the typed fruit, asks the server to load it (CommF_ "LoadFruit").
+      3. Confirms the fruit Tool actually appeared in your Backpack/Character
+         before reporting success.
+
+    What it does NOT do:
+      - Create, duplicate or fake fruits.
+      - Send data anywhere (no webhooks, no HTTP, no account collection).
+]]
+
+--// Services
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// Remove old copy if re-executed
+local GUI_NAME = "ALYA_SPAWNER_GUI"
+local function getGuiParent()
+    local ok, hui = pcall(function() return gethui and gethui() end)
+    if ok and hui then return hui end
+    local ok2, core = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and core then
+        -- test write access
+        local t = Instance.new("Folder")
+        local okp = pcall(function() t.Parent = core end)
+        t:Destroy()
+        if okp then return core end
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local guiParent = getGuiParent()
+local old = guiParent:FindFirstChild(GUI_NAME)
+if old then old:Destroy() end
+
+--// Fruit list (display name -> internal Blox Fruits item name)
+local FRUITS = {
+    "Rocket", "Spin", "Blade", "Spring", "Bomb", "Smoke", "Spike", "Flame",
+    "Falcon", "Ice", "Sand", "Dark", "Eagle", "Diamond", "Light", "Rubber",
+    "Ghost", "Magma", "Quake", "Buddha", "Love", "Creation", "Spider", "Sound",
+    "Phoenix", "Portal", "Rumble", "Pain", "Blizzard", "Gravity", "Mammoth",
+    "T-Rex", "Dough", "Shadow", "Venom", "Gas", "Control", "Spirit", "Dragon",
+    "Leopard", "Kitsune", "Yeti",
+}
+
+local ALIASES = {
+    ["trex"] = "T-Rex", ["t rex"] = "T-Rex", ["t-rex"] = "T-Rex",
+    ["tyrannosaurus"] = "T-Rex", ["mochi"] = "Dough", ["kit"] = "Kitsune",
+    ["fox"] = "Kitsune", ["leo"] = "Leopard", ["drag"] = "Dragon",
+    ["bud"] = "Buddha", ["budha"] = "Buddha", ["chop"] = "Blade",
+}
+
+local function normalize(s)
+    s = tostring(s or ""):lower()
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    s = s:gsub("%s+", " ")
+    return s
+end
+
+-- "Dragon-Dragon" / "dragon" / "Dragon Fruit" -> "dragon"
+local function baseKey(s)
+    s = normalize(s)
+    s = s:gsub(" fruit$", "")
+    local first = s:match("^(.-)%-")
+    -- handle T-Rex-T-Rex style names
+    if s == "t-rex-t-rex" or s == "t-rex" then return "t-rex" end
+    if first and s:sub(#first + 2) == first then
+        return first
+    end
+    return s
+end
+
+local function resolveFruitName(input)
+    local n = normalize(input)
+    if n == "" then return nil end
+    if ALIASES[n] then return ALIASES[n] end
+    local b = baseKey(n)
+    for _, f in ipairs(FRUITS) do
+        if normalize(f) == b then return f end
+    end
+    -- partial match fallback
+    for _, f in ipairs(FRUITS) do
+        if normalize(f):sub(1, #b) == b and #b >= 3 then return f end
+    end
+    return nil
+end
+
+--// Game remote
+local function getRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remotes then
+        remotes = ReplicatedStorage:WaitForChild("Remotes", 5)
+    end
+    return remotes and (remotes:FindFirstChild("CommF_") or remotes:WaitForChild("CommF_", 5))
+end
+
+local function getInventory()
+    local remote = getRemote()
+    if not remote then return nil, "Remote not found" end
+    local ok, result = pcall(function()
+        return remote:InvokeServer("getInventory")
+    end)
+    if not ok then return nil, tostring(result) end
+    if type(result) ~= "table" then return nil, "Inventory unavailable" end
+    return result
+end
+
+-- Returns the exact inventory entry name if the fruit is owned
+local function findOwnedFruit(fruitDisplayName)
+    local inv, err = getInventory()
+    if not inv then return nil, err end
+
+    local target = normalize(fruitDisplayName)
+    for _, item in pairs(inv) do
+        if type(item) == "table" then
+            local itemName = item.Name or item.name
+            local itemType = item.Type or item.type
+            local isFruit = (itemType == "Blox Fruit") or (itemType == nil)
+            if itemName and isFruit and baseKey(itemName) == target then
+                return itemName
+            end
+        end
+    end
+    return nil
+end
+
+local function findFruitTool(fruitDisplayName)
+    local target = normalize(fruitDisplayName)
+    local containers = { LocalPlayer.Backpack, LocalPlayer.Character }
+    for _, c in ipairs(containers) do
+        if c then
+            for _, t in ipairs(c:GetChildren()) do
+                if t:IsA("Tool") and baseKey(t.Name) == target then
+                    return t
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// Core action
+-- returns: "success" | "notfound" | "error", detail
+local function retrieveFruit(fruitDisplayName)
+    -- Already in Backpack/Character?
+    if findFruitTool(fruitDisplayName) then
+        return "success"
+    end
+
+    local ownedName, err = findOwnedFruit(fruitDisplayName)
+    if not ownedName then
+        if err then return "error", err end
+        return "notfound"
+    end
+
+    local remote = getRemote()
+    if not remote then return "error", "Remote not found" end
+
+    local ok, res = pcall(function()
+        return remote:InvokeServer("LoadFruit", ownedName)
+    end)
+    if not ok then return "error", tostring(res) end
+
+    -- Verify the Tool really arrived (up to ~4 seconds)
+    local t0 = tick()
+    while tick() - t0 < 4 do
+        if findFruitTool(fruitDisplayName) then
+            return "success"
+        end
+        task.wait(0.15)
+    end
+
+    return "error", "Server did not give the fruit (it may be on cooldown or blocked)"
+end
+
+--// GUI
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = guiParent
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 300, 0, 210)
+Main.Position = UDim2.new(0.5, -150, 0.5, -105)
+Main.BackgroundColor3 = Color3.fromRGB(24, 20, 36)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 12)
+
+local stroke = Instance.new("UIStroke", Main)
+stroke.Color = Color3.fromRGB(170, 90, 255)
+stroke.Thickness = 2
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -40, 0, 38)
+Title.Position = UDim2.new(0, 12, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "ALYA SPAWNER"
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 20
+Title.TextColor3 = Color3.fromRGB(220, 170, 255)
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Main
+
+local Close = Instance.new("TextButton")
+Close.Size = UDim2.new(0, 28, 0, 28)
+Close.Position = UDim2.new(1, -34, 0, 5)
+Close.BackgroundColor3 = Color3.fromRGB(60, 40, 80)
+Close.Text = "X"
+Close.Font = Enum.Font.GothamBold
+Close.TextSize = 14
+Close.TextColor3 = Color3.fromRGB(255, 255, 255)
+Close.Parent = Main
+Instance.new("UICorner", Close).CornerRadius = UDim.new(0, 8)
+Close.MouseButton1Click:Connect(function() ScreenGui:Destroy() end)
+
+local Input = Instance.new("TextBox")
+Input.Size = UDim2.new(1, -24, 0, 42)
+Input.Position = UDim2.new(0, 12, 0, 52)
+Input.BackgroundColor3 = Color3.fromRGB(40, 34, 60)
+Input.PlaceholderText = "Write Fruit Name Here"
+Input.PlaceholderColor3 = Color3.fromRGB(150, 140, 180)
+Input.Text = ""
+Input.ClearTextOnFocus = false
+Input.Font = Enum.Font.Gotham
+Input.TextSize = 16
+Input.TextColor3 = Color3.fromRGB(255, 255, 255)
+Input.Parent = Main
+Instance.new("UICorner", Input).CornerRadius = UDim.new(0, 8)
+
+local Spawn = Instance.new("TextButton")
+Spawn.Size = UDim2.new(1, -24, 0, 42)
+Spawn.Position = UDim2.new(0, 12, 0, 104)
+Spawn.BackgroundColor3 = Color3.fromRGB(140, 70, 230)
+Spawn.Text = "SPAWN FRUIT"
+Spawn.Font = Enum.Font.GothamBold
+Spawn.TextSize = 17
+Spawn.TextColor3 = Color3.fromRGB(255, 255, 255)
+Spawn.AutoButtonColor = true
+Spawn.Parent = Main
+Instance.new("UICorner", Spawn).CornerRadius = UDim.new(0, 8)
+
+local Status = Instance.new("TextLabel")
+Status.Size = UDim2.new(1, -24, 0, 44)
+Status.Position = UDim2.new(0, 12, 0, 156)
+Status.BackgroundTransparency = 1
+Status.Text = ""
+Status.Font = Enum.Font.GothamBold
+Status.TextSize = 14
+Status.TextWrapped = true
+Status.TextColor3 = Color3.fromRGB(255, 255, 255)
+Status.Parent = Main
+
+local function setStatus(text, color)
+    Status.Text = text
+    Status.TextColor3 = color
+end
+
+local GREEN = Color3.fromRGB(90, 255, 140)
+local RED = Color3.fromRGB(255, 90, 90)
+local YELLOW = Color3.fromRGB(255, 220, 100)
+
+--// Dragging (mouse + touch)
+do
+    local dragging, dragStart, startPos
+    Main.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+            or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = i.Position
+            startPos = Main.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            Main.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y
+            )
+        end
+    end)
+end
+
+--// Button logic
+local busy = false
+Spawn.MouseButton1Click:Connect(function()
+    if busy then return end
+
+    local fruit = resolveFruitName(Input.Text)
+    if not fruit then
+        setStatus("FRUIT NOT FOUND IN INVENTORY", RED)
+        return
+    end
+
+    busy = true
+    Spawn.Text = "CHECKING..."
+    setStatus("Checking inventory...", YELLOW)
+
+    local result, detail = retrieveFruit(fruit)
+
+    if result == "success" then
+        setStatus("FRUIT EQUIPPED SUCCESSFULLY", GREEN)
+    elseif result == "notfound" then
+        setStatus("FRUIT NOT FOUND IN INVENTORY", RED)
+    else
+        setStatus("ERROR: " .. tostring(detail), RED)
+    end
+
+    Spawn.Text = "SPAWN FRUIT"
+    busy = false
+end)
